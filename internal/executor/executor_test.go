@@ -41,3 +41,13 @@ func TestHashIsDeterministic(t *testing.T) {
 		t.Fatal("hash should ignore ID")
 	}
 }
+
+func TestReadOnlyRunsInDryRun(t *testing.T) {
+	fr := &FakeRunner{}
+	x := &Executor{Runner: fr, DryRun: true, Out: &bytes.Buffer{}}
+	_, err := x.Capture(context.Background(),
+		Operation{ID: "r", Argv: []string{"jls"}, ReadOnly: true})
+	if err != nil || len(fr.Calls) != 1 {
+		t.Fatalf("read-only op should execute in dry-run: %v %d", err, len(fr.Calls))
+	}
+}

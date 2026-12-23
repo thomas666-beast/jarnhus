@@ -25,6 +25,7 @@ type Operation struct {
 	Argv   []string
 	Stdin  string
 	Env    []string
+	ReadOnly bool
 }
 
 func (o Operation) Hash() string {

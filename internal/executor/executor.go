@@ -25,10 +25,12 @@ func (e *FailedError) Error() string {
 		e.Op.ID, e.Result.ExitCode, strings.Join(e.Op.Argv, " "))
 }
 
-func (x *Executor) Do(ctx context.Context, op Operation) error {
-	if x.DryRun {
+// Capture runs op and returns its result. A non-zero exit is not an error here;
+// only a failure to start the command is. Read-only ops run even in dry-run.
+func (x *Executor) Capture(ctx context.Context, op Operation) (Result, error) {
+	if x.DryRun && !op.ReadOnly {
 		fmt.Fprintf(x.Out, "[dry-run] %s\n", strings.Join(op.Argv, " "))
-		return nil
+		return Result{}, nil
 	}
 	res, err := x.Runner.Run(ctx, op)
 	status := "executed"
@@ -42,10 +44,16 @@ func (x *Executor) Do(ctx context.Context, op Operation) error {
 			Stderr: res.Stderr, Duration: res.Duration.String(), Status: status,
 		})
 	}
+	return res, err
+}
+
+// Do runs op and turns a non-zero exit into a *FailedError.
+func (x *Executor) Do(ctx context.Context, op Operation) error {
+	res, err := x.Capture(ctx, op)
 	if err != nil {
 		return err
 	}
-	if res.ExitCode != 0 {
+	if res.ExitCode != 0 && !(x.DryRun && !op.ReadOnly) {
 		return &FailedError{Op: op, Result: res}
 	}
 	return nil
