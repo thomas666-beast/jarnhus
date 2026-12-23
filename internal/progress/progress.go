@@ -35,12 +35,12 @@ func Line(label string, done, total int64, elapsed time.Duration) string {
 }
 
 type Bar struct {
-	w      io.Writer
-	label  string
-	total  int64
-	done   int64
-	start  time.Time
-	last   time.Time
+	w     io.Writer
+	label string
+	total int64
+	done  int64
+	start time.Time
+	last  time.Time
 }
 
 func New(w io.Writer, label string, total int64) *Bar {

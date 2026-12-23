@@ -19,12 +19,12 @@ const (
 )
 
 type Operation struct {
-	ID     string
-	Kind   Kind
-	Origin string
-	Argv   []string
-	Stdin  string
-	Env    []string
+	ID       string
+	Kind     Kind
+	Origin   string
+	Argv     []string
+	Stdin    string
+	Env      []string
 	ReadOnly bool
 }
 

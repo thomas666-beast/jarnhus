@@ -25,15 +25,16 @@ type Jail struct {
 }
 
 type Network struct {
-	Mode          string   `json:"mode"`
-	Bridge        string   `json:"bridge,omitempty"`
-	Interface     string   `json:"interface,omitempty"`
-	Epair         string   `json:"epair,omitempty"`
-	IP            string   `json:"ip,omitempty"`
-	Gateway       string   `json:"gateway,omitempty"`
-	NAT           bool     `json:"nat,omitempty"`
-	LoopbackFirst bool     `json:"loopback_first,omitempty"`
+	Mode          string    `json:"mode"`
+	Bridge        string    `json:"bridge,omitempty"`
+	Interface     string    `json:"interface,omitempty"`
+	Epair         string    `json:"epair,omitempty"`
+	IP            string    `json:"ip,omitempty"`
+	Gateway       string    `json:"gateway,omitempty"`
+	NAT           bool      `json:"nat,omitempty"`
+	LoopbackFirst bool      `json:"loopback_first,omitempty"`
 	Ports         []PortFwd `json:"ports,omitempty"`
+	Loopback      string    `json:"loopback,omitempty"`
 }
 
 type PortFwd struct {
