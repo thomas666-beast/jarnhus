@@ -21,6 +21,7 @@ type Jail struct {
 	LastUpdate   map[string]time.Time `json:"last_update,omitempty"`
 	LastFailure  *Failure             `json:"last_failure,omitempty"`
 	Created      time.Time            `json:"created"`
+	Storage      string               `json:"storage,omitempty"`
 }
 
 type Network struct {
