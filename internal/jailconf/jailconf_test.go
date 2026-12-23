@@ -65,3 +65,28 @@ func TestWriteAndRemove(t *testing.T) {
 		t.Fatal("removing a missing conf should not fail")
 	}
 }
+
+func TestRenderHooks(t *testing.T) {
+	out, err := Render(Spec{
+		Name: "web", Path: "/j/web",
+		Net:      []string{"vnet"},
+		PreStart: []string{"a", "b"},
+		Start:    []string{"x"},
+		PostStop: []string{"z"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"exec.prestart = \"a\";\n\texec.prestart += \"b\";",
+		"exec.start = \"x\";\n\texec.start += \"/bin/sh /etc/rc\";",
+		"exec.poststop = \"z\";",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if _, err := Render(Spec{Name: "web", Path: "/j/web", PreStart: []string{"echo $x"}}); err == nil {
+		t.Fatal("$ must be rejected (jail.conf would expand it)")
+	}
+}
