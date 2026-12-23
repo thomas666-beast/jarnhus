@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/thomas666-beast/jarnhus/internal/executor"
 	"github.com/thomas666-beast/jarnhus/internal/jailconf"
+	"github.com/thomas666-beast/jarnhus/internal/network"
 	"github.com/thomas666-beast/jarnhus/internal/release"
 	"github.com/thomas666-beast/jarnhus/internal/state"
 	"github.com/thomas666-beast/jarnhus/internal/storage"
@@ -24,6 +27,7 @@ type Manager struct {
 	Releases *release.Manager
 	State    *state.Store
 	ConfDir  string
+	PFDir    string
 	Out      io.Writer
 }
 
@@ -33,6 +37,47 @@ type Row struct {
 	Storage string
 	Running bool
 	Created time.Time
+}
+
+func (m *Manager) confPath(name string) string {
+	return filepath.Join(m.ConfDir, name+".conf")
+}
+
+func (m *Manager) netOpts() network.Options {
+	return network.Options{PFDir: m.PFDir}
+}
+
+func cfgFromState(n state.Network) network.Config {
+	c := network.Config{
+		Mode: network.Mode(n.Mode), Bridge: n.Bridge, Interface: n.Interface, IP: n.IP,
+		Gateway: n.Gateway, NAT: n.NAT, LoopbackFirst: n.LoopbackFirst,
+	}
+	for _, p := range n.Ports {
+		c.Ports = append(c.Ports, network.Port{Host: p.Host, Jail: p.Jail})
+	}
+	return c
+}
+
+func usedFrom(st *state.State) network.Used {
+	u := network.Used{
+		IPs: map[string]string{}, Loopbacks: map[string]string{},
+		Epairs: map[string]string{}, HostPorts: map[int]string{},
+	}
+	for n, j := range st.Jails {
+		if ip := network.HostIP(j.Network.IP); ip != "" {
+			u.IPs[ip] = n
+		}
+		if j.Network.Loopback != "" {
+			u.Loopbacks[j.Network.Loopback] = n
+		}
+		if j.Network.Epair != "" {
+			u.Epairs[j.Network.Epair] = n
+		}
+		for _, p := range j.Network.Ports {
+			u.HostPorts[p.Host] = n
+		}
+	}
+	return u
 }
 
 func (m *Manager) Get(name string) (state.Jail, error) {
@@ -68,7 +113,23 @@ func (m *Manager) Running(ctx context.Context, name string) (bool, error) {
 	return res.ExitCode == 0, nil
 }
 
-func (m *Manager) Create(ctx context.Context, name, rel string) error {
+func (m *Manager) checkPF(ctx context.Context) []string {
+	ro := func(id string, argv ...string) (executor.Result, error) {
+		return m.Exec.Capture(ctx, executor.Operation{
+			ID: id, Kind: executor.KindCmdRun, Origin: "network", ReadOnly: true, Argv: argv,
+		})
+	}
+	var w []string
+	if res, err := ro("pf-info", "pfctl", "-si"); err != nil || res.ExitCode != 0 || !strings.Contains(res.Stdout, "Enabled") {
+		w = append(w, "pf is not enabled; run: sudo service pf enable && sudo service pf start")
+	}
+	if res, err := ro("pf-nat", "pfctl", "-sn"); err != nil || !strings.Contains(res.Stdout, "jarnhus") {
+		w = append(w, `/etc/pf.conf has no jarnhus anchors; add nat-anchor "jarnhus/*" and rdr-anchor "jarnhus/*" before any filter rules, then run: sudo pfctl -f /etc/pf.conf`)
+	}
+	return w
+}
+
+func (m *Manager) Create(ctx context.Context, name, rel string, cfg *network.Config) error {
 	if !release.ValidVersion(rel) {
 		return fmt.Errorf("invalid release %q (expected e.g. 15.1-RELEASE)", rel)
 	}
@@ -77,32 +138,88 @@ func (m *Manager) Create(ctx context.Context, name, rel string) error {
 	}
 	typ := m.Storage.Detect(ctx)
 	spec := jailconf.Spec{Name: name, Path: m.Storage.Path(name)}
-	content, err := jailconf.Render(spec)
-	if err != nil {
+	if _, err := jailconf.Render(spec); err != nil {
 		return err
-	}
-	if found, err := m.exists(name); err != nil {
-		return err
-	} else if found {
-		return fmt.Errorf("jail %q already exists", name)
 	}
 
-	if !m.Exec.DryRun {
+	var be network.Backend
+	if cfg != nil {
+		var err error
+		if be, err = network.ForMode(cfg.Mode, m.netOpts()); err != nil {
+			return err
+		}
+	}
+
+	var plan network.Plan
+	prepare := func(st *state.State) error {
+		if _, ok := st.Jails[name]; ok {
+			return fmt.Errorf("jail %q already exists", name)
+		}
+		if be == nil {
+			return nil
+		}
+		p, err := be.Prepare(name, *cfg, usedFrom(st))
+		plan = p
+		return err
+	}
+
+	if m.Exec.DryRun {
+		if err := m.State.View(prepare); err != nil {
+			return err
+		}
+	} else {
 		dataset := ""
 		if typ == storage.ZFS {
 			dataset = m.Storage.DatasetFor(name)
 		}
 		err := m.State.Update(func(st *state.State) error {
-			if _, ok := st.Jails[name]; ok {
-				return fmt.Errorf("jail %q already exists", name)
+			if err := prepare(st); err != nil {
+				return err
 			}
-			st.Jails[name] = &state.Jail{
+			j := &state.Jail{
 				Name: name, Release: rel, Dataset: dataset, Storage: string(typ),
 				Network: state.Network{Mode: "none"}, Created: time.Now().UTC(),
 			}
+			if cfg != nil {
+				n := state.Network{
+					Mode: string(cfg.Mode), Interface: cfg.Interface, Bridge: cfg.Bridge,
+					IP: cfg.IP, Gateway: cfg.Gateway, NAT: cfg.NAT,
+					LoopbackFirst: cfg.LoopbackFirst, Loopback: plan.Loopback, Epair: plan.Epair,
+				}
+				for _, p := range cfg.Ports {
+					n.Ports = append(n.Ports, state.PortFwd{Host: p.Host, Jail: p.Jail})
+				}
+				j.Network = n
+			}
+			st.Jails[name] = j
 			return nil
 		})
 		if err != nil {
+			return err
+		}
+	}
+
+	warnings := plan.Warnings
+	if plan.NeedsPF {
+		warnings = append(warnings, m.checkPF(ctx)...)
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(m.Out, "warning: %s\n", w)
+	}
+	for _, op := range plan.Pre {
+		if err := m.Exec.Do(ctx, op); err != nil {
+			return err
+		}
+	}
+	for _, f := range plan.Files {
+		if m.Exec.DryRun {
+			fmt.Fprintf(m.Out, "[dry-run] write %s:\n%s", f.Path, f.Content)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(f.Path, []byte(f.Content), 0o644); err != nil {
 			return err
 		}
 	}
@@ -113,8 +230,24 @@ func (m *Manager) Create(ctx context.Context, name, rel string) error {
 	if err := m.Storage.Populate(ctx, m.Releases.Dir(rel), name); err != nil {
 		return err
 	}
+	if cfg != nil {
+		err := m.Exec.Do(ctx, executor.Operation{
+			ID: "jail-resolv-" + name, Kind: executor.KindCmdRun, Origin: "jail",
+			Argv: []string{"cp", "/etc/resolv.conf", m.Storage.Path(name) + "/etc/resolv.conf"},
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	spec.Net, spec.PreStart, spec.Start = plan.ConfLines, plan.PreStart, plan.Start
+	spec.PostStart, spec.PostStop = plan.PostStart, plan.PostStop
+	content, err := jailconf.Render(spec)
+	if err != nil {
+		return err
+	}
 	if m.Exec.DryRun {
-		fmt.Fprintf(m.Out, "[dry-run] write %s:\n%s", filepath.Join(m.ConfDir, name+".conf"), content)
+		fmt.Fprintf(m.Out, "[dry-run] write %s:\n%s", m.confPath(name), content)
 		return nil
 	}
 	_, err = jailconf.Write(m.ConfDir, spec)
@@ -134,8 +267,8 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		return nil
 	}
 	err = m.Exec.Do(ctx, executor.Operation{
-		ID: "jail-start-" + name, Kind: executor.KindServiceStart, Origin: "jail",
-		Argv: []string{"service", "jail", "onestart", name},
+		ID: "jail-start-" + name, Kind: executor.KindCmdRun, Origin: "jail",
+		Argv: []string{"jail", "-f", m.confPath(name), "-c", name},
 	})
 	if err != nil || m.Exec.DryRun {
 		return err
@@ -161,8 +294,8 @@ func (m *Manager) Stop(ctx context.Context, name string) error {
 		return nil
 	}
 	return m.Exec.Do(ctx, executor.Operation{
-		ID: "jail-stop-" + name, Kind: executor.KindServiceStart, Origin: "jail",
-		Argv: []string{"service", "jail", "onestop", name},
+		ID: "jail-stop-" + name, Kind: executor.KindCmdRun, Origin: "jail",
+		Argv: []string{"jail", "-f", m.confPath(name), "-r", name},
 	})
 }
 
@@ -184,8 +317,18 @@ func (m *Manager) Destroy(ctx context.Context, name string, confirm func() bool)
 	if err := m.Storage.Destroy(ctx, name); err != nil {
 		return err
 	}
+	if mode := network.Mode(j.Network.Mode); mode == network.Vnet || mode == network.Shared {
+		if be, err := network.ForMode(mode, m.netOpts()); err == nil {
+			ops, _ := be.Teardown(name, cfgFromState(j.Network))
+			for _, op := range ops {
+				if err := m.Exec.Do(ctx, op); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if m.Exec.DryRun {
-		fmt.Fprintf(m.Out, "[dry-run] remove %s\n", filepath.Join(m.ConfDir, name+".conf"))
+		fmt.Fprintf(m.Out, "[dry-run] remove %s\n", m.confPath(name))
 		return nil
 	}
 	if err := jailconf.Remove(m.ConfDir, name); err != nil {
