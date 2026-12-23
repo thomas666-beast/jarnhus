@@ -20,9 +20,25 @@ type FailedError struct {
 	Result Result
 }
 
+func tailLines(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (e *FailedError) Error() string {
-	return fmt.Sprintf("op %s failed (exit %d): %s",
+	msg := fmt.Sprintf("op %s failed (exit %d): %s",
 		e.Op.ID, e.Result.ExitCode, strings.Join(e.Op.Argv, " "))
+	out := strings.TrimSpace(e.Result.Stderr)
+	if out == "" {
+		out = strings.TrimSpace(e.Result.Stdout)
+	}
+	if out != "" {
+		msg += "\n" + tailLines(out, 10)
+	}
+	return msg
 }
 
 // Capture runs op and returns its result. A non-zero exit is not an error here;

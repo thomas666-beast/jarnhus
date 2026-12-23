@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"strings"
 )
 
 func TestDryRunDoesNotExecute(t *testing.T) {
@@ -49,5 +50,16 @@ func TestReadOnlyRunsInDryRun(t *testing.T) {
 		Operation{ID: "r", Argv: []string{"jls"}, ReadOnly: true})
 	if err != nil || len(fr.Calls) != 1 {
 		t.Fatalf("read-only op should execute in dry-run: %v %d", err, len(fr.Calls))
+	}
+}
+
+func TestFailedErrorIncludesOutput(t *testing.T) {
+	fr := &FakeRunner{Responses: map[string]Result{
+		"service jail onestart a": {ExitCode: 1, Stderr: "service: /etc/rc.d/jail does not exist"},
+	}}
+	x := &Executor{Runner: fr, Out: &bytes.Buffer{}}
+	err := x.Do(context.Background(), Operation{ID: "s", Argv: []string{"service", "jail", "onestart", "a"}})
+	if err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("stderr missing from error: %v", err)
 	}
 }
