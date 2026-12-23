@@ -234,3 +234,5 @@ func (m *Manager) Prune(inUse map[string]bool, confirm func(Info) bool) ([]strin
 	}
 	return removed, nil
 }
+
+func (m *Manager) Dir(v string) string { return m.dir(v) }
