@@ -2,13 +2,52 @@ version: 1
 jails:
   web:
     release: 15.1-RELEASE
+    depends_on: [app]
+    network:
+      ip: 10.10.0.10/24
+      gateway: 10.10.0.1
+      interface: vtnet0
+      nat: true
+      ports: ["80:80"]
     packages: [nginx]
     services: [nginx]
     files:
       - src: ./scripts/hello.sh      # relative to the spec file
         dest: /root/hello.sh
         mode: "0755"
+      - src: ./nginx/nginx.conf
+        dest: /usr/local/etc/nginx/nginx.conf
+        notify: nginx                # restart nginx when this file changes
     run:
       - name: hello
         command: ["/root/hello.sh"]
         when: once                   # once (default) or always
+
+  db:
+    release: 15.1-RELEASE
+    network: { ip: 10.10.0.11/24, gateway: 10.10.0.1, interface: vtnet0, nat: true }
+    params: { allow.sysvipc: 1 }
+    packages: [postgresql17-server]
+    services: [postgresql]
+    files:
+      - { src: ./scripts/pg-setup.sh, dest: /root/pg-setup.sh, mode: "0700" }
+      - { src: ./secrets/db-password, dest: /root/db-password, mode: "0600" }
+    run:
+      - name: pg-setup
+        command: ["/root/pg-setup.sh", "10.10.0.11", "10.10.0.0/24", "app", "app"]
+
+  app:
+    release: 15.1-RELEASE
+    depends_on: [db]
+    network: { ip: 10.10.0.12/24, gateway: 10.10.0.1, interface: vtnet0, nat: true }
+    packages: [python311]
+    files:
+      - { src: ./app, dest: /opt/app, notify: myapp }
+    run:
+      - name: venv
+        command: ["/usr/local/bin/python3.11", "-m", "venv", "--without-pip", "/opt/app/venv"]
+    process:
+      name: myapp
+      command: ["/opt/app/venv/bin/python", "/opt/app/server.py"]
+      workdir: /opt/app
+      env: { APP_ENV: production, DB_HOST: "10.10.0.11" }

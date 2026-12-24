@@ -31,19 +31,24 @@ type File struct {
 }
 
 type Jail struct {
-	Release  string   `yaml:"release"`
-	Network  *Network `yaml:"network"`
-	Packages []string `yaml:"packages"`
-	Services []string `yaml:"services"`
-	Files    []Copy   `yaml:"files"`
-	Run      []Step   `yaml:"run"`
+	Release   string            `yaml:"release"`
+	DependsOn []string          `yaml:"depends_on"`
+	Network   *Network          `yaml:"network"`
+	Packages  []string          `yaml:"packages"`
+	Services  []string          `yaml:"services"`
+	Files     []Copy            `yaml:"files"`
+	Run       []Step            `yaml:"run"`
+	Params    map[string]string `yaml:"params"`
+	Process   *Process          `yaml:"process"`
 }
 
 // Copy puts a host file into the jail.
 type Copy struct {
-	Src  string `yaml:"src"`
-	Dest string `yaml:"dest"`
-	Mode string `yaml:"mode"`
+	Src     string `yaml:"src"`
+	Dest    string `yaml:"dest"`
+	Mode    string `yaml:"mode"`
+	Notify  string `yaml:"notify"`
+	Content string `yaml:"-"`
 }
 
 // Step is a command run inside the jail with jexec.
@@ -142,6 +147,57 @@ func (f *File) Names() []string {
 	return names
 }
 
+// Order returns jail names so that every jail comes after the jails it
+// depends on. Ties are broken alphabetically, so a spec without depends_on
+// keeps the plain alphabetical order. Unknown and self dependencies are
+// ignored here; Validate reports them.
+func (f *File) Order() ([]string, error) {
+	indeg := map[string]int{}
+	dependents := map[string][]string{}
+	for _, n := range f.Names() {
+		indeg[n] += 0
+		for _, d := range f.Jails[n].DependsOn {
+			if _, ok := f.Jails[d]; !ok || d == n {
+				continue
+			}
+			indeg[n]++
+			dependents[d] = append(dependents[d], n)
+		}
+	}
+	var ready, out []string
+	for _, n := range f.Names() {
+		if indeg[n] == 0 {
+			ready = append(ready, n)
+		}
+	}
+	for len(ready) > 0 {
+		sort.Strings(ready)
+		n := ready[0]
+		ready = ready[1:]
+		out = append(out, n)
+		for _, m := range dependents[n] {
+			indeg[m]--
+			if indeg[m] == 0 {
+				ready = append(ready, m)
+			}
+		}
+	}
+	if len(out) != len(f.Jails) {
+		done := map[string]bool{}
+		for _, n := range out {
+			done[n] = true
+		}
+		var stuck []string
+		for _, n := range f.Names() {
+			if !done[n] {
+				stuck = append(stuck, n)
+			}
+		}
+		return nil, fmt.Errorf("depends_on forms a cycle among: %s", strings.Join(stuck, ", "))
+	}
+	return out, nil
+}
+
 func parsePort(s string) (network.Port, error) {
 	h, j, found := strings.Cut(strings.TrimSpace(s), ":")
 	if !found {
@@ -171,8 +227,12 @@ func (j Jail) Config() (*network.Config, error) {
 	if network.HostIP(n.IP) == "" {
 		return nil, fmt.Errorf("network.ip %q is invalid (use CIDR form, e.g. 10.10.0.10/24)", n.IP)
 	}
+	bridge := n.Bridge
+	if bridge == "" && mode == network.Vnet {
+		bridge = "bridge0"
+	}
 	cfg := &network.Config{
-		Mode: mode, Bridge: n.Bridge, Interface: n.Interface, IP: n.IP,
+		Mode: mode, Bridge: bridge, Interface: n.Interface, IP: n.IP,
 		Gateway: n.Gateway, NAT: n.NAT, LoopbackFirst: n.LoopbackFirst,
 	}
 	for _, s := range n.Ports {
@@ -236,6 +296,24 @@ func checkSteps(add func(string, ...any), jail string, steps []Step) {
 	}
 }
 
+func (f *File) checkDepends(add func(string, ...any)) {
+	for _, name := range f.Names() {
+		seen := map[string]bool{}
+		for _, d := range f.Jails[name].DependsOn {
+			switch {
+			case d == name:
+				add("jail %q: depends_on cannot list itself", name)
+			case seen[d]:
+				add("jail %q: depends_on %q is listed twice", name, d)
+			}
+			if _, ok := f.Jails[d]; !ok {
+				add("jail %q: depends_on %q is not a jail in this spec", name, d)
+			}
+			seen[d] = true
+		}
+	}
+}
+
 // Validate checks syntax and cross-jail conflicts, and reports every problem.
 // Host-dependent checks (bridge exists, address in use) stay in network.Prepare.
 func (f *File) Validate() error {
@@ -261,6 +339,8 @@ func (f *File) Validate() error {
 		checkList(add, name, "service", j.Services, svcRe)
 		checkFiles(add, name, j.Files)
 		checkSteps(add, name, j.Run)
+		checkParams(add, name, j.Params)
+		checkProcess(add, name, j)
 		cfg, err := j.Config()
 		if err != nil {
 			add("jail %q: %v", name, err)
@@ -281,6 +361,10 @@ func (f *File) Validate() error {
 			}
 			hostPorts[p.Host] = name
 		}
+	}
+	f.checkDepends(add)
+	if _, err := f.Order(); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

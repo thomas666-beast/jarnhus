@@ -30,6 +30,15 @@ func hashFile(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// sourceHash hashes what a copy would write: inline content or the source file.
+func sourceHash(c spec.Copy) (string, error) {
+	if c.Content != "" {
+		sum := sha256.Sum256([]byte(c.Content))
+		return hex.EncodeToString(sum[:]), nil
+	}
+	return hashFile(c.Src)
+}
+
 // resolveInRoot maps an absolute jail path to a host path and refuses paths
 // that would leave the jail root through a symlink.
 func resolveInRoot(root, dest string) (string, error) {
@@ -80,7 +89,7 @@ func (m *Manager) FileCurrent(name string, c spec.Copy) (bool, error) {
 	if !info.Mode().IsRegular() || info.Mode().Perm() != mode {
 		return false, nil
 	}
-	want, err := hashFile(c.Src)
+	want, err := sourceHash(c)
 	if err != nil {
 		return false, err
 	}
@@ -94,14 +103,18 @@ func (m *Manager) FileCurrent(name string, c spec.Copy) (bool, error) {
 // CopyFiles writes each file into the jail root. It works on a stopped jail.
 func (m *Manager) CopyFiles(ctx context.Context, name string, files []spec.Copy) error {
 	for _, c := range files {
+		label := c.Src
+		if c.Content != "" {
+			label = "(generated)"
+		}
 		if m.Exec.DryRun {
-			fmt.Fprintf(m.Out, "dry-run copy %s -> %s:%s\n", c.Src, name, c.Dest)
+			fmt.Fprintf(m.Out, "dry-run copy %s -> %s:%s\n", label, name, c.Dest)
 			continue
 		}
 		if err := m.copyFile(name, c); err != nil {
-			return fmt.Errorf("copy %s to %s: %w", c.Src, c.Dest, err)
+			return fmt.Errorf("copy %s to %s: %w", label, c.Dest, err)
 		}
-		fmt.Fprintf(m.Out, "copied %s -> %s:%s\n", c.Src, name, c.Dest)
+		fmt.Fprintf(m.Out, "copied %s -> %s:%s\n", label, name, c.Dest)
 	}
 	return nil
 }
@@ -118,11 +131,15 @@ func (m *Manager) copyFile(name string, c spec.Copy) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	in, err := os.Open(c.Src)
-	if err != nil {
-		return err
+	var in io.Reader = strings.NewReader(c.Content)
+	if c.Content == "" {
+		fh, err := os.Open(c.Src)
+		if err != nil {
+			return err
+		}
+		defer fh.Close()
+		in = fh
 	}
-	defer in.Close()
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".jarnhus-*")
 	if err != nil {
 		return err

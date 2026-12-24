@@ -30,11 +30,13 @@ type Action struct {
 	Jail    string
 	Release string          // create
 	Config  *network.Config // create; nil means no networking
+	Params  []string        // create: jail.conf parameter lines
 	Changes []FieldChange   // change
 	Install []string        // create, provision: packages to install
 	Enable  []string        // create, provision: rc services to enable
 	Files   []spec.Copy     // create, provision: files to copy into the jail
 	Steps   []spec.Step     // create, provision: commands to run in the jail
+	Restart []string        // provision: running services to restart after files changed
 }
 
 type Plan struct {
@@ -51,6 +53,8 @@ type Probe struct {
 	Files map[string]bool
 	// Steps maps a step name to true when it already ran with the same command.
 	Steps map[string]bool
+	// ParamsOK is true when the jail's jail.conf has every params line.
+	ParamsOK bool
 }
 
 type Options struct {
@@ -94,8 +98,36 @@ func pendingSteps(want []spec.Step, done map[string]bool) []spec.Step {
 	return out
 }
 
+// restartTargets lists the services named by notify on changed files. Services
+// that are being enabled now start on their own, so they are left out.
+func restartTargets(files []spec.Copy, enable []string, running bool) []string {
+	if !running {
+		return nil
+	}
+	skip := map[string]bool{}
+	for _, e := range enable {
+		skip[e] = true
+	}
+	var out []string
+	for _, c := range files {
+		if c.Notify != "" && !skip[c.Notify] {
+			skip[c.Notify] = true
+			out = append(out, c.Notify)
+		}
+	}
+	return out
+}
+
 func Diff(f *spec.File, st *state.State, o Options) (Plan, error) {
 	var p Plan
+	order, err := f.Order()
+	if err != nil {
+		return Plan{}, err
+	}
+	depRank := make(map[string]int, len(order))
+	for i, n := range order {
+		depRank[n] = i
+	}
 	for _, name := range f.Names() {
 		j := f.Jails[name]
 		cfg, err := j.Config()
@@ -105,22 +137,27 @@ func Diff(f *spec.File, st *state.State, o Options) (Plan, error) {
 		cur, ok := st.Jails[name]
 		if !ok {
 			p.Actions = append(p.Actions, Action{
-				Kind: KindCreate, Jail: name, Release: j.Release, Config: cfg,
-				Install: j.Packages, Enable: j.Services, Files: j.Files, Steps: j.Run,
+				Kind: KindCreate, Jail: name, Release: j.Release, Config: cfg, Params: j.ParamLines(),
+				Install: j.Packages, Enable: j.AllServices(), Files: j.AllFiles(), Steps: j.Run,
 			})
 			continue
 		}
-		if ch := changes(j.Release, cfg, cur); len(ch) > 0 {
+		ch := changes(j.Release, cfg, cur)
+		if lines := j.ParamLines(); len(lines) > 0 && o.Probes != nil && !o.Probes[name].ParamsOK {
+			ch = append(ch, FieldChange{"params", "missing in jail.conf", strings.Join(lines, " ")})
+		}
+		if len(ch) > 0 {
 			p.Actions = append(p.Actions, Action{Kind: KindChange, Jail: name, Changes: ch})
 			continue
 		}
 		if o.Probes != nil {
 			pr := o.Probes[name]
-			install, enable := missing(j.Packages, pr.Packages), missing(j.Services, pr.Services)
-			files, steps := pendingFiles(j.Files, pr.Files), pendingSteps(j.Run, pr.Steps)
+			install, enable := missing(j.Packages, pr.Packages), missing(j.AllServices(), pr.Services)
+			files, steps := pendingFiles(j.AllFiles(), pr.Files), pendingSteps(j.Run, pr.Steps)
 			if len(install)+len(enable)+len(files)+len(steps) > 0 {
 				p.Actions = append(p.Actions, Action{
 					Kind: KindProvision, Jail: name, Install: install, Enable: enable, Files: files, Steps: steps,
+					Restart: restartTargets(files, enable, o.Running[name]),
 				})
 			}
 		}
@@ -139,10 +176,19 @@ func Diff(f *spec.File, st *state.State, o Options) (Plan, error) {
 		}
 	}
 	sort.Strings(p.Unmanaged)
+	rankOf := func(jail string) int {
+		if r, ok := depRank[jail]; ok {
+			return r
+		}
+		return len(order)
+	}
 	sort.SliceStable(p.Actions, func(i, k int) bool {
 		a, b := p.Actions[i], p.Actions[k]
 		if kindRank[a.Kind] != kindRank[b.Kind] {
 			return kindRank[a.Kind] < kindRank[b.Kind]
+		}
+		if ra, rb := rankOf(a.Jail), rankOf(b.Jail); ra != rb {
+			return ra < rb
 		}
 		return a.Jail < b.Jail
 	})
@@ -260,6 +306,9 @@ func workNote(a Action) string {
 		}
 		parts = append(parts, "run "+strings.Join(names, ", "))
 	}
+	if len(a.Restart) > 0 {
+		parts = append(parts, "restart "+strings.Join(a.Restart, ", "))
+	}
 	return strings.Join(parts, "; ")
 }
 
@@ -270,6 +319,9 @@ func (p Plan) Render(w io.Writer) {
 		switch a.Kind {
 		case KindCreate:
 			fmt.Fprintf(w, "+ create %s (%s), then start\n", a.Jail, describe(a.Release, a.Config))
+			if len(a.Params) > 0 {
+				fmt.Fprintf(w, "    params: %s\n", strings.Join(a.Params, " "))
+			}
 			if note := workNote(a); note != "" {
 				fmt.Fprintf(w, "    provision: %s\n", note)
 			}

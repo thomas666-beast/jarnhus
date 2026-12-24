@@ -40,6 +40,9 @@ func loadSpec(path string) (*spec.File, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	f.ResolveSources(filepath.Dir(path))
+	if err := f.ExpandDirs(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	return f, nil
 }
 
@@ -82,12 +85,20 @@ func buildPlan(ctx context.Context, m *jail.Manager, f *spec.File) (plan.Plan, e
 	}
 	probes := map[string]plan.Probe{}
 	for name, j := range f.Jails {
-		if !inState[name] || len(j.Packages)+len(j.Services)+len(j.Files)+len(j.Run) == 0 {
+		files, services := j.AllFiles(), j.AllServices()
+		if !inState[name] || len(j.Packages)+len(services)+len(files)+len(j.Run)+len(j.Params) == 0 {
 			continue
 		}
 		pr := plan.Probe{
 			Packages: map[string]bool{}, Services: map[string]bool{},
 			Files: map[string]bool{}, Steps: map[string]bool{},
+		}
+		if len(j.Params) > 0 {
+			ok, err := m.ParamsCurrent(name, j.ParamLines())
+			if err != nil {
+				return plan.Plan{}, fmt.Errorf("jail %q: %w", name, err)
+			}
+			pr.ParamsOK = ok
 		}
 		if len(j.Packages) > 0 {
 			installed, err := m.Installed(ctx, name)
@@ -96,14 +107,14 @@ func buildPlan(ctx context.Context, m *jail.Manager, f *spec.File) (plan.Plan, e
 			}
 			pr.Packages = installed
 		}
-		for _, s := range j.Services {
+		for _, s := range services {
 			on, err := m.ServiceEnabled(ctx, name, s)
 			if err != nil {
 				return plan.Plan{}, err
 			}
 			pr.Services[s] = on
 		}
-		for _, c := range j.Files {
+		for _, c := range files {
 			ok, err := m.FileCurrent(name, c)
 			if err != nil {
 				return plan.Plan{}, fmt.Errorf("jail %q: %w", name, err)
@@ -206,17 +217,50 @@ func snapshotBefore(ctx context.Context, m *jail.Manager, name string, out io.Wr
 	return snap, nil
 }
 
-// provisionJail installs packages, enables services and copies files. It does
-// not need the jail to be running.
+// provisionJail installs packages, copies files, then enables services, so a
+// service's rc script exists before it is enabled. It does not need the jail
+// to be running. When the action has run steps, services are left for
+// finishJail so they start only after the steps have set up their data.
 func provisionJail(ctx context.Context, m *jail.Manager, a plan.Action, out io.Writer) error {
-	if len(a.Install)+len(a.Enable) > 0 {
+	enable := a.Enable
+	if len(a.Steps) > 0 {
+		enable = nil
+	}
+	if len(a.Install) > 0 {
 		fmt.Fprintf(out, "provisioning %s (package downloads can take a while)\n", a.Jail)
-		if err := m.Provision(ctx, a.Jail, a.Install, a.Enable); err != nil {
+		if err := m.Provision(ctx, a.Jail, a.Install, nil); err != nil {
 			return err
 		}
 	}
 	if len(a.Files) > 0 {
-		return m.CopyFiles(ctx, a.Jail, a.Files)
+		if err := m.CopyFiles(ctx, a.Jail, a.Files); err != nil {
+			return err
+		}
+	}
+	if len(enable) > 0 {
+		fmt.Fprintf(out, "enabling services in %s: %v\n", a.Jail, enable)
+		return m.Provision(ctx, a.Jail, nil, enable)
+	}
+	return nil
+}
+
+// finishJail runs the steps in the running jail, enables and starts the
+// services that provisionJail held back, and restarts services whose files
+// changed.
+func finishJail(ctx context.Context, m *jail.Manager, a plan.Action, out io.Writer) error {
+	if len(a.Steps) > 0 {
+		if err := m.RunSteps(ctx, a.Jail, a.Steps); err != nil {
+			return err
+		}
+		if len(a.Enable) > 0 {
+			fmt.Fprintf(out, "enabling and starting services in %s: %v\n", a.Jail, a.Enable)
+			if err := m.EnableServices(ctx, a.Jail, a.Enable); err != nil {
+				return err
+			}
+		}
+	}
+	if len(a.Restart) > 0 {
+		return m.RestartServices(ctx, a.Jail, a.Restart)
 	}
 	return nil
 }
@@ -229,16 +273,17 @@ func applyPlan(ctx context.Context, m *jail.Manager, p plan.Plan, out io.Writer)
 			if err := m.Create(ctx, a.Jail, a.Release, a.Config); err != nil {
 				return fmt.Errorf("create %s: %w", a.Jail, err)
 			}
+			if err := m.SetParams(a.Jail, a.Params); err != nil {
+				return fmt.Errorf("params %s: %w", a.Jail, err)
+			}
 			if err := provisionJail(ctx, m, a, out); err != nil {
 				return fmt.Errorf("provision %s: %w", a.Jail, err)
 			}
 			if err := startAfterCreate(ctx, m, a.Jail, out); err != nil {
 				return fmt.Errorf("start %s: %w", a.Jail, err)
 			}
-			if len(a.Steps) > 0 {
-				if err := m.RunSteps(ctx, a.Jail, a.Steps); err != nil {
-					return fmt.Errorf("run %s: %w", a.Jail, err)
-				}
+			if err := finishJail(ctx, m, a, out); err != nil {
+				return fmt.Errorf("run %s: %w", a.Jail, err)
 			}
 		case plan.KindProvision:
 			snap, err := snapshotBefore(ctx, m, a.Jail, out)
@@ -246,9 +291,12 @@ func applyPlan(ctx context.Context, m *jail.Manager, p plan.Plan, out io.Writer)
 				return err
 			}
 			err = provisionJail(ctx, m, a, out)
-			if err == nil && len(a.Steps) > 0 {
-				if err = startAfterCreate(ctx, m, a.Jail, out); err == nil {
-					err = m.RunSteps(ctx, a.Jail, a.Steps)
+			if err == nil && (len(a.Steps) > 0 || len(a.Restart) > 0) {
+				if len(a.Steps) > 0 {
+					err = startAfterCreate(ctx, m, a.Jail, out)
+				}
+				if err == nil {
+					err = finishJail(ctx, m, a, out)
 				}
 			}
 			if err != nil {
