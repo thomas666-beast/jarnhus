@@ -33,7 +33,7 @@ func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'
 // RCScript returns the rc.d script that runs the process under daemon(8).
 func (p Process) RCScript() string {
 	id := p.rcID()
-	args := []string{"-r", "-P", "${pidfile}", "-o", "${logfile}"}
+	args := []string{"-f", "-r", "-P", "${pidfile}", "-o", "${logfile}"}
 	if p.User != "" && p.User != "root" {
 		args = append(args, "-u", p.User)
 	}

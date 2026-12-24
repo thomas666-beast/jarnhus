@@ -18,7 +18,7 @@ func TestRCScript(t *testing.T) {
 		`rcvar="my_app_enable"`,
 		`: ${my_app_enable:="NO"}`,
 		`cd '/opt/app' || return 1`,
-		`command_args="-r -P ${pidfile} -o ${logfile} -- /usr/bin/env 'A=it'\''s' 'B=2' '/opt/app/venv/bin/python' '/opt/app/server.py'"`,
+		`command_args="-f -r -P ${pidfile} -o ${logfile} -- /usr/bin/env 'A=it'\''s' 'B=2' '/opt/app/venv/bin/python' '/opt/app/server.py'"`,
 		`run_rc_command "$1"`,
 	} {
 		if !strings.Contains(s, want) {
