@@ -1,0 +1,14 @@
+version: 1
+jails:
+  web:
+    release: 15.1-RELEASE
+    packages: [nginx]
+    services: [nginx]
+    files:
+      - src: ./scripts/hello.sh      # relative to the spec file
+        dest: /root/hello.sh
+        mode: "0755"
+    run:
+      - name: hello
+        command: ["/root/hello.sh"]
+        when: once                   # once (default) or always

@@ -151,6 +151,7 @@ func (m *Manager) Create(ctx context.Context, name, rel string, cfg *network.Con
 	}
 
 	var plan network.Plan
+	var hostWarns []string
 	prepare := func(st *state.State) error {
 		if _, ok := st.Jails[name]; ok {
 			return fmt.Errorf("jail %q already exists", name)
@@ -160,6 +161,11 @@ func (m *Manager) Create(ctx context.Context, name, rel string, cfg *network.Con
 		}
 		p, err := be.Prepare(name, *cfg, usedFrom(st))
 		plan = p
+		if err != nil {
+			return err
+		}
+		// A failure here aborts before the jail is recorded in state.
+		hostWarns, err = network.Preflight(ctx, m.Exec, plan.NeedsPF)
 		return err
 	}
 
@@ -199,7 +205,8 @@ func (m *Manager) Create(ctx context.Context, name, rel string, cfg *network.Con
 		}
 	}
 
-	warnings := plan.Warnings
+	warnings := append([]string{}, plan.Warnings...)
+	warnings = append(warnings, hostWarns...)
 	if plan.NeedsPF {
 		warnings = append(warnings, m.checkPF(ctx)...)
 	}
@@ -255,7 +262,8 @@ func (m *Manager) Create(ctx context.Context, name, rel string, cfg *network.Con
 }
 
 func (m *Manager) Start(ctx context.Context, name string) error {
-	if _, err := m.Get(name); err != nil {
+	j, err := m.Get(name)
+	if err != nil {
 		return err
 	}
 	up, err := m.Running(ctx, name)
@@ -265,6 +273,14 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 	if up {
 		fmt.Fprintf(m.Out, "jail %s is already running\n", name)
 		return nil
+	}
+	needsPF := j.Network.NAT || len(j.Network.Ports) > 0
+	warns, err := network.Preflight(ctx, m.Exec, needsPF)
+	if err != nil {
+		return err
+	}
+	for _, w := range warns {
+		fmt.Fprintf(m.Out, "warning: %s\n", w)
 	}
 	err = m.Exec.Do(ctx, executor.Operation{
 		ID: "jail-start-" + name, Kind: executor.KindCmdRun, Origin: "jail",
