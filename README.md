@@ -412,4 +412,4 @@ Based on each project's documentation as of December 2026. This compares design,
 
 ## License and contributing
 
-Add your license here. Run `gofmt -w internal && go vet ./... && go test ./...` before every commit.
+MIT. Run `gofmt -w internal && go vet ./... && go test ./...` before every commit.
